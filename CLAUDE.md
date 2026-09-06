@@ -50,7 +50,9 @@ src/meeting_transcribe/
     paths.py             # case_id = parent directory name of audio file
     run_paths.py         # new_run_dir() → cases/<id>/runs/<YYYYMMDD-HHMMSS>/
     pipeline_report.py   # Markdown preamble with cost/token summary
-cases/                   # <case_id>/audio.m4a + runs/<timestamp>/notes.md  [gitignored]
+    run_artifacts.py     # Per-stage flush to the run dir — paid output survives a later crash
+    stt_cache.py         # .transcribe_cache.json — audio-hash + model keyed STT cache
+cases/                   # <case_id>/audio.m4a + runs/<timestamp>/{notes.md, transcript_raw.txt, ...}  [gitignored]
 test_references/         # Ground truth for evaluation  [gitignored — PII]
 docs/
   PIPELINE_INSIGHTS.md   # Benchmark results, STT comparison tables, cost breakdown
@@ -60,7 +62,7 @@ docs/
 ## Pipeline stages
 
 1. **Orchestrator** (`--context` / `--ref-doc` / `--ref-dir`) — OpenRouter LLM → keyterms for STT, speaker names/roles, llm_context for downstream stages.
-2. **STT** — ElevenLabs Scribe v2 (default, best for Hebrew). Returns word-level diarized lines: `[speaker_0] [0:00-0:05] words...`
+2. **STT** — ElevenLabs Scribe v2 (default, best for Hebrew). Returns word-level diarized lines: `[speaker_0] [0:00-0:05] words...` Cached by audio hash; written to `transcript_raw.txt` before any LLM stage runs.
 3. **Speaker labels** — LLM maps `[speaker_N]` → real names. Skipped if no `--context`.
 4. **Reconcile** — LLM splits mis-merged speaker turns. Skip with `--no-reconcile`.
 5. **Structured notes** — LLM → summary, action items, decisions. Skip with `--no-structure`.
@@ -68,7 +70,8 @@ docs/
 ## Key design decisions
 
 - **Language**: `--language auto` (omit from ElevenLabs) beats `--language he` for code-switched audio per benchmark. `--language` is required, no default.
-- **Cache**: SHA256 hash (first 16 chars) of audio file = stable cache key in `.transcribe_cache.json`.
+- **STT cache**: key `transcript:<sha256[:16] of audio>:<stt model>` in `.transcribe_cache.json` (cwd; `STT_CACHE_PATH` overrides). Wired into `core/stt.transcribe()`, so both the main pipeline and the compare tools reuse it — a re-run of the same audio does not re-pay ElevenLabs. Keyterms / speaker count / language live as separate variants under the key, so switching between them never returns a stale transcript and never evicts the other. `--no-cache` forces a fresh paid call. LLM stages are not cached.
+- **Crash safety**: every stage writes its own file into the run dir the moment it finishes (`orchestrator_context.json`, `transcript_raw.txt`, `transcript_labeled.txt`, `transcript_reconciled.txt`, `structured_notes.md`) before the next stage starts. A failure in stage N (e.g. OpenRouter 402) leaves stages 1..N-1 on disk and prints their paths; `notes.md` is still the assembled final document.
 - **Chunking**: Files >25MB or >20min are auto-chunked; ElevenLabs handles 3h+ files.
 - **OpenRouter**: All LLM calls go through `https://openrouter.ai/api/v1` with `OPENROUTER_API_KEY`.
 - **Case ID**: derived from the audio file's parent directory name (lowercase, underscores).

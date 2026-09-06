@@ -41,7 +41,7 @@ Audio (.m4a)
 - Stage 1 language param intentionally set to `he` (Hebrew-dominant) rather than locked, to handle code-switching
 - Stage 2 is optional but strongly recommended — lifts Semantic scores from ~4 → 9 across all Stage 3 models
 - Stages 2 and 3 could be collapsed into a single prompt for production use (no significant quality loss, one fewer API call)
-- All results cached by SHA256 file hash + model ID in `.transcribe_cache.json`
+- STT results cached by SHA256 file hash (first 16 chars) + STT model ID in `.transcribe_cache.json` — a re-run of the same audio is free. LLM stage outputs are not cached.
 
 ---
 

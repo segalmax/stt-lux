@@ -15,6 +15,14 @@ Model routing (defaults — no fallbacks; missing API keys exit with error):
 
 Use --run to write notes.md under <case>/runs/<timestamp>/. Use --output-dir DIR for a chosen folder.
 
+Each stage flushes its own output into that folder as soon as it finishes
+(orchestrator_context.json, transcript_raw.txt, transcript_labeled.txt,
+transcript_reconciled.txt, structured_notes.md), so a failure in a later stage — an
+OpenRouter 402, a dropped connection — never destroys the paid STT transcript.
+
+STT results are cached in .transcribe_cache.json by audio SHA256 + STT model, so a
+re-run of the same audio is free; --no-cache forces a fresh paid call.
+
 Document context: pass --ref-doc FILE (repeatable) or --ref-dir DIR to give the orchestrator reference
 documents (prior notes, agenda, glossary). Combined with --context (meeting situation string).
   --ref-dir alone: orchestrator infers participants and keyterms from docs (best-effort)
@@ -25,8 +33,10 @@ Requirements: pip install -e .  and  brew install ffmpeg
 """
 
 import argparse
+import json
 import os
 import sys
+import traceback
 from pathlib import Path
 
 from meeting_transcribe.core.audio import audio_duration_seconds
@@ -43,10 +53,15 @@ from meeting_transcribe.core.orchestrate_context import (
     run_context_orchestrator,
 )
 from meeting_transcribe.core.pipeline_report import transcribe_notes_preamble
+from meeting_transcribe.core.run_artifacts import RunArtifacts
 from meeting_transcribe.core.run_paths import ensure_output_dir, new_run_dir
 from meeting_transcribe.core.stt import transcribe
 from meeting_transcribe.core.structure import organize_speakers_openrouter, reconcile_transcript_openrouter, structure_notes
 from meeting_transcribe.core.vocab import extract_vocab_from_file
+
+
+# Set by main() so the top-level handler can name the stage outputs that survived a crash.
+_ARTIFACTS: RunArtifacts | None = None
 
 
 def parse_args() -> argparse.Namespace:
@@ -113,6 +128,11 @@ Full list: https://openrouter.ai/models
     parser.add_argument("--keyterms", help="Comma-separated terms for STT (merged with orchestrator when --context is set)", default="")
     parser.add_argument("--num-speakers", type=int, default=2, help="Expected number of speakers for diarization (default: 2)")
     parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Force a fresh (paid) STT call instead of reusing .transcribe_cache.json for this audio+model",
+    )
+    parser.add_argument(
         "--stt-model",
         default=None,
         help="STT override (default: elevenlabs/scribe-v2; requires ELEVENLABS_API_KEY)",
@@ -130,7 +150,7 @@ Full list: https://openrouter.ai/models
     return parser.parse_args()
 
 
-def main() -> None:
+def run_pipeline() -> None:
     args = parse_args()
     audio_path = args.audio_file
     if not os.path.exists(audio_path):
@@ -157,6 +177,15 @@ def main() -> None:
         output_path = str(new_run_dir(audio_path) / "notes.md")
     else:
         output_path = str(ap.parent / f"{ap.stem}_notes.md")
+
+    # Every stage flushes its output here as it completes, so a crash in a later
+    # (paid) stage cannot destroy the earlier stages' results.
+    artifacts = RunArtifacts(
+        Path(output_path).parent,
+        prefix="" if (args.run or args.output_dir) else f"{Path(output_path).stem}_",
+    )
+    global _ARTIFACTS
+    _ARTIFACTS = artifacts
 
     print("=== Meeting Transcription Tool ===")
     print(f"Input:    {audio_path}")
@@ -206,6 +235,20 @@ def main() -> None:
             "  Participants: "
             + ", ".join(f"{n} ({r})" for n, r in zip(orch.speaker_names, orch.speaker_roles, strict=True))
         )
+        artifacts.write(
+            "orchestrator_context.json",
+            json.dumps(
+                {
+                    "model": om,
+                    "keyterms": orch.keyterms,
+                    "speaker_names": orch.speaker_names,
+                    "speaker_roles": orch.speaker_roles,
+                    "llm_context": orch.llm_context,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
         print()
 
     keyterms_list = list(dict.fromkeys((orch.keyterms if orch else []) + manual_kt))
@@ -243,10 +286,15 @@ def main() -> None:
         keyterms=keyterms_list,
         num_speakers=args.num_speakers,
         language_code=language_code,
+        use_cache=not args.no_cache,
     )
+    stt_cached = bool(stt_meta.get("cached")) if stt_meta else False
     audio_sec = audio_duration_seconds(audio_path)
     print(f"  Audio duration: {audio_sec:.1f}s")
-    print(f"  Transcript: {len(transcript):,} characters | est. ${transcription_cost:.4f}")
+    cost_note = "cached, $0.0000" if stt_cached else f"est. ${transcription_cost:.4f}"
+    print(f"  Transcript: {len(transcript):,} characters | {cost_note}")
+    # Written before any LLM stage runs — this is the expensive output to protect.
+    artifacts.write("transcript_raw.txt", transcript)
     print()
 
     stg += 1
@@ -285,6 +333,7 @@ def main() -> None:
             transcript_raw, org_model, speakers, spk_ctx
         )
         print(f"  Tokens: {org_in:,} in + {org_out:,} out | {org_elapsed:.1f}s")
+        artifacts.write("transcript_labeled.txt", labeled)
         print()
         stg += 1
 
@@ -299,6 +348,7 @@ def main() -> None:
         )
         transcript_for_structure = reconciled
         print(f"  Tokens: {rec_in:,} in + {rec_out:,} out | {rec_elapsed:.1f}s")
+        artifacts.write("transcript_reconciled.txt", reconciled)
         print()
         stg += 1
     elif speakers and args.no_reconcile:
@@ -312,6 +362,7 @@ def main() -> None:
             transcript_for_structure, args.model, ctx_for_structure
         )
         print(f"  Tokens: {struct_in:,} in + {struct_out:,} out | {struct_elapsed:.1f}s")
+        artifacts.write("structured_notes.md", structured_notes)
         print()
 
     raw_stt_chars = len(transcript_raw)
@@ -322,6 +373,7 @@ def main() -> None:
         audio_path=str(ap),
         stt_model=stt_model,
         stt_cost=transcription_cost,
+        stt_cached=stt_cached,
         raw_stt_chars=raw_stt_chars,
         labeled_chars=labeled_chars,
         audio_duration_s=audio_sec,
@@ -388,7 +440,8 @@ def main() -> None:
         oco = f"  ${orchestrator_cost:.4f}" if orchestrator_cost else "  (see openrouter.ai/activity)"
         print(f"  Orchestrator     {om}")
         print(f"                  {orchestrator_in:,} in + {orchestrator_out:,} out tokens  {orchestrator_elapsed:.1f}s{oco}")
-    print(f"  Transcription   {stt_model}  ${transcription_cost:.4f}")
+    stt_cost_str = "$0.0000 (cache hit)" if stt_cached else f"${transcription_cost:.4f}"
+    print(f"  Transcription   {stt_model}  {stt_cost_str}")
     if speakers:
         oc = f"  ${org_cost:.4f}" if org_cost else "  (see openrouter.ai/activity)"
         print(f"  Speaker labels  {org_model}")
@@ -414,9 +467,25 @@ def main() -> None:
     print(f"  Pipeline total (est.): ${total_est:.4f}")
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Console-script entry point — same failure reporting as `python -m`."""
     try:
-        main()
+        run_pipeline()
     except RuntimeError as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        if _ARTIFACTS:
+            _ARTIFACTS.report_preserved()
         sys.exit(1)
+    except Exception as e:
+        # Anything a later stage can throw (LLM 402/429, network drop, timeout).
+        # The paid output already on disk is the point — name it instead of only
+        # dumping a traceback.
+        traceback.print_exc()
+        print(f"\nERROR: pipeline failed in a later stage: {type(e).__name__}: {e}", file=sys.stderr)
+        if _ARTIFACTS:
+            _ARTIFACTS.report_preserved()
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

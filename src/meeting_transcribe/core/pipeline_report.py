@@ -14,6 +14,7 @@ def transcribe_notes_preamble(
     audio_path: str,
     stt_model: str,
     stt_cost: float,
+    stt_cached: bool = False,
     raw_stt_chars: int,
     labeled_chars: int,
     audio_duration_s: float,
@@ -91,7 +92,11 @@ def transcribe_notes_preamble(
         *stt_extra,
         f"- **Keyterms for STT:** {keyterms_count} term(s)",
         f"- **Expected speakers (hint):** {num_speakers}",
-        f"- **Cost (est.):** ${stt_cost:.4f}",
+        (
+            "- **Cost:** $0.0000 — served from the STT cache (`.transcribe_cache.json`), no vendor call"
+            if stt_cached
+            else f"- **Cost (est.):** ${stt_cost:.4f}"
+        ),
         "",
     ]
     n += 1

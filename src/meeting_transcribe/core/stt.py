@@ -3,9 +3,11 @@ import os
 import urllib.error
 import urllib.request
 import uuid
+from typing import Any
 
 from openai import OpenAI
 
+from meeting_transcribe.core import stt_cache
 from meeting_transcribe.core.audio import audio_duration_seconds, chunk_audio
 
 
@@ -158,27 +160,45 @@ def transcribe(
     keyterms: list[str] | None = None,
     num_speakers: int = 2,
     language_code: str | None = "he",
-) -> tuple[str, float, dict[str, float | int | None]]:
+    use_cache: bool = True,
+) -> tuple[str, float, dict[str, Any]]:
     """Transcribe audio. Returns (transcript, cost_usd, meta).
 
-    meta (ElevenLabs): last_word_end_s, word_count — empty dict otherwise.
+    meta (ElevenLabs): last_word_end_s, word_count — empty dict otherwise. meta["cached"]
+    is True when the transcript came from `.transcribe_cache.json` (cost is then 0.0).
     language_code: BCP-47 code passed to ElevenLabs (e.g. "he", "en"). Pass None to omit
     (auto-detect) — recommended for Hebrew/English code-switched audio.
+    use_cache: read/write the audio-hash cache — set False to force a fresh paid call.
     """
     if stt_model is None:
         stt_model = DEFAULT_STT_MODEL
-
-    if stt_model == "elevenlabs/scribe-v2" and not os.environ.get("ELEVENLABS_API_KEY"):
-        raise RuntimeError("ELEVENLABS_API_KEY is required for elevenlabs/scribe-v2 (default STT). Set it or pass --stt-model for an OpenAI model.")
-    if stt_model != "elevenlabs/scribe-v2" and not os.environ.get("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is required for OpenAI STT models.")
 
     file_mb = os.path.getsize(audio_path) / (1024 * 1024)
     duration_s = audio_duration_seconds(audio_path)
     duration_min = duration_s / 60
     print(f"Audio file: {file_mb:.1f} MB, {duration_s:.1f}s ({duration_min:.2f} min)")
 
-    meta: dict[str, float | int | None] = {}
+    cost = duration_min * TRANSCRIPTION_COSTS_PER_MIN.get(stt_model, TRANSCRIPTION_COST_PER_MIN)
+    meta: dict[str, Any] = {}
+    key: str | None = None
+    params: dict[str, Any] | None = None
+    # Cache lookup precedes the API-key check on purpose: a cached re-run must work
+    # even when the STT key is gone or the vendor account is out of credit.
+    if use_cache:
+        key = stt_cache.cache_key(audio_path, stt_model)
+        params = stt_cache.request_params(keyterms, num_speakers, language_code, vocab_prompt)
+        hit = stt_cache.lookup(key, params)
+        if hit is not None:
+            text, meta = hit
+            meta["cached"] = True
+            print(f"Cache hit ({key}) — skipping paid STT call (saved est. ${cost:.4f})")
+            return text, 0.0, meta
+
+    if stt_model == "elevenlabs/scribe-v2" and not os.environ.get("ELEVENLABS_API_KEY"):
+        raise RuntimeError("ELEVENLABS_API_KEY is required for elevenlabs/scribe-v2 (default STT). Set it or pass --stt-model for an OpenAI model.")
+    if stt_model != "elevenlabs/scribe-v2" and not os.environ.get("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY is required for OpenAI STT models.")
+
     if stt_model == "elevenlabs/scribe-v2":
         print(f"Transcribing ({stt_model})...")
         text, meta = transcribe_elevenlabs(
@@ -207,6 +227,7 @@ def transcribe(
                 pass
             text = "\n\n".join(parts)
 
-    cost = duration_min * TRANSCRIPTION_COSTS_PER_MIN.get(stt_model, TRANSCRIPTION_COST_PER_MIN)
+    if key is not None and params is not None:
+        stt_cache.store(key, text, meta, params, stt_model)
 
     return text, cost, meta
